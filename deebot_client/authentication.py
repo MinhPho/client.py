@@ -10,7 +10,16 @@ import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin
 
-from aiohttp import ClientResponseError, ClientSession, ClientTimeout, hdrs
+from aiohttp import (
+    ClientError,
+    ClientResponseError,
+    ClientSession,
+    ClientTimeout,
+    ConnectionTimeoutError,
+    RedirectClientError,
+    RequestInfo,
+    hdrs,
+)
 import meteorjson
 
 from .const import COUNTRY_CHINA, PATH_API_USERS_USER, REALM
@@ -39,7 +48,7 @@ _CLIENT_KEY = "1520391301804"
 _CLIENT_SECRET = "6c319b2a5cd3e66e39159c2e28f2fce9"  # noqa: S105
 _AUTH_CLIENT_KEY = "1520391491841"
 _AUTH_CLIENT_SECRET = "77ef58ce3afbe337da74aa8c5ab963a9"  # noqa: S105
-_PRIVATE_API_PATH_FORMAT = "/v1/private/{country}/{lang}/{deviceId}/{appCode}/{appVersion}/{channel}/{deviceType}/{endpoint}"
+_PRIVATE_API_PATH_FORMAT = "/{apiVersion}/private/{country}/{lang}/{deviceId}/{appCode}/{appVersion}/{channel}/{deviceType}/{endpoint}"
 _GLOBAL_AUTHCODE_PATH = "/v1/global/auth/getAuthCode"
 _PUBLIC_KEY_CONFIG = "PUBLIC.KEY.CONFIG"
 # How long teardown waits for subscribers to store new account credentials.
@@ -47,7 +56,7 @@ _ACCOUNT_CALLBACK_TIMEOUT = 5
 _META = {
     "lang": "EN",
     "appCode": "global_e",
-    "appVersion": "3.14.0",
+    "appVersion": "3.16.1",
     "channel": "google_play",
     "deviceType": "1",
 }
@@ -66,6 +75,7 @@ class RestConfiguration:
     portal_url: str
     login_url: str
     auth_code_url: str
+    self_hosted: bool = False
 
 
 def create_rest_config(
@@ -94,6 +104,7 @@ def create_rest_config(
         portal_url=portal_url,
         login_url=login_url,
         auth_code_url=auth_code_url,
+        self_hosted=bool(override_rest_url),
     )
 
 
@@ -109,12 +120,21 @@ class _AuthClient:
         account_id: str,
         password_hash: str,
         *,
+        password: str | None = None,
         on_account_credentials: Callable[[AccountCredentials], None] | None = None,
     ) -> None:
         self._config = config
         self._account_id = account_id
         self._password_hash = password_hash
+        # China and self-hosted servers still use the hash-based login.
+        self._password = (
+            None if config.country == COUNTRY_CHINA or config.self_hosted else password
+        )
         self._on_account_credentials = on_account_credentials
+        self._risk_ticket: str | None = None
+        self._verify_id: str | None = None
+        self._verified_account: AccountCredentials | None = None
+        self._login2_error: tuple[type[AuthenticationError], str] | None = None
 
         self._meta: dict[str, str] = {
             **_META,
@@ -123,32 +143,78 @@ class _AuthClient:
         }
         self._public_key: PublicKey | None = None
 
+    def clear_login_error(self) -> None:
+        """Allow another password attempt after a rejected login2."""
+        self._login2_error = None
+
     async def login(self) -> Credentials:
         """Login using username and password."""
         _LOGGER.debug("Start login to EcovacsAPI")
-        login_password_resp = await self.__call_login_api(
-            self._account_id, self._password_hash
-        )
-        return await self.__complete_login(
-            login_password_resp, "Invalid login response"
-        )
+        if self._password is not None:
+            if self._login2_error is not None:
+                error, message = self._login2_error
+                raise error(message)
+            params: dict[str, str | int] = {
+                "encryptAccount": await self.__encrypt(self._account_id),
+                "encryptPwd": await self.__encrypt(self._password),
+            }
+            try:
+                response = await self.__call_login2_api(params)
+            except (DeviceVerificationRequiredError, InvalidAuthenticationError) as ex:
+                # Don't keep the traceback or repeat login2 for concurrent callers.
+                self._login2_error = type(ex), str(ex)
+                raise
+        else:
+            response = await self.__call_login_api(
+                self._account_id, self._password_hash
+            )
+        return await self.__complete_login(response, "Invalid login response")
 
     async def request_device_verification_code(self) -> None:
         """Request a one-time email code to verify the configured device ID."""
-        encrypted_email = await self.__encrypt_account(self._account_id)
-        await self.__call_private_api(
+        if self._password is not None and not self._risk_ticket:
+            raise AuthenticationError("Missing risk ticket")
+        encrypted_email = await self.__encrypt(self._account_id)
+        response = await self.__call_private_api(
             "user/sendEmailVerifyCode",
             {
                 "encryptEmail": encrypted_email,
-                "verifyType": "EMAIL_VERIFY_DEVICE",
+                "verifyType": "EMAIL_LOGIN_RISK_CHECK"
+                if self._password is not None
+                else "EMAIL_VERIFY_DEVICE",
                 "supportChar": "N",
                 "isForce": "N",
             },
         )
+        if self._password is not None:
+            data = self.__expect_dict(response, "Invalid sendEmailVerifyCode response")
+            verify_id = data.get("verifyId")
+            if not isinstance(verify_id, str) or not verify_id:
+                raise AuthenticationError("Missing verifyId")
+            self._verify_id = verify_id
 
     async def verify_device(self, verification_code: str) -> Credentials:
         """Verify the configured device ID using a one-time email code."""
-        encrypted_account = await self.__encrypt_account(self._account_id)
+        if self._password is not None:
+            if self._verified_account is not None:
+                return await self.login_with_account(self._verified_account)
+            if not self._risk_ticket or not self._verify_id:
+                raise AuthenticationError("Missing risk ticket or verifyId")
+            response = await self.__call_private_api(
+                "user/loginByRiskVerify",
+                {
+                    "riskTicket": self._risk_ticket,
+                    "encryptEmail": await self.__encrypt(self._account_id),
+                    "verifyId": self._verify_id,
+                    "verifyCode": verification_code.strip(),
+                },
+                api_version="v2",
+            )
+            return await self.__complete_login(
+                response, "Invalid loginByRiskVerify response", risk_verification=True
+            )
+
+        encrypted_account = await self.__encrypt(self._account_id)
         response = await self.__call_private_api(
             "user/verifyDevice",
             {
@@ -161,15 +227,23 @@ class _AuthClient:
         )
         return await self.__complete_login(response, "Invalid verifyDevice response")
 
-    async def __complete_login(self, response: Any, error: str) -> Credentials:
+    async def __complete_login(
+        self, response: Any, error: str, *, risk_verification: bool = False
+    ) -> Credentials:
         """Complete login using the Ecovacs user credentials of the response."""
         data = self.__expect_dict(response, error)
-        try:
-            account = AccountCredentials(
-                access_token=str(data["accessToken"]), user_id=str(data["uid"])
-            )
-        except KeyError as ex:
-            raise AuthenticationError(error) from ex
+        if data.get("uid") in (None, "") or data.get("accessToken") in (None, ""):
+            raise AuthenticationError(error)
+        account = AccountCredentials(
+            access_token=str(data["accessToken"]), user_id=str(data["uid"])
+        )
+        if risk_verification:
+            if data.get("loginResult") not in (None, "SUCCESS"):
+                raise AuthenticationError(error)
+            # The code is spent even if minting portal credentials fails.
+            self.clear_login_error()
+            self._risk_ticket = self._verify_id = None
+            self._verified_account = account
 
         if self._on_account_credentials is not None:
             self._on_account_credentials(account)
@@ -194,6 +268,8 @@ class _AuthClient:
         )
 
         _LOGGER.debug("Login to EcovacsAPI successfully")
+        self.clear_login_error()
+        self._verified_account = None
         return Credentials(
             token=user_access_token,
             user_id=user_id,
@@ -201,32 +277,42 @@ class _AuthClient:
         )
 
     async def __do_auth_response(self, url: str, params: dict[str, Any]) -> Any:
-        async with self._config.session.get(
-            url, params=params, timeout=_TIMEOUT
-        ) as res:
-            res.raise_for_status()
+        try:
+            async with self._config.session.get(
+                url, params=params, timeout=_TIMEOUT
+            ) as res:
+                res.raise_for_status()
 
-            # ecovacs returns a json but content_type header is set to text
-            content_type = res.headers.get(hdrs.CONTENT_TYPE, "").lower()
-            json = await res.json(content_type=content_type)
-            if not isinstance(json, dict):
-                raise AuthenticationError("Invalid authentication response")
-            _LOGGER.debug("got %s", json)
-            code = json.get("code")
-            # TODO better error handling
-            if code == "0000":
-                return json.get("data")
-            message = json.get("msg", "")
-            if code in ["1005", "1010"]:
-                raise InvalidAuthenticationError(message)
-            if code == "1012":
-                raise InvalidVerificationCodeError(message)
-            if code == "1013":
-                raise DeviceVerificationRequiredError(message)
+                # ecovacs returns a json but content_type header is set to text
+                content_type = res.headers.get(hdrs.CONTENT_TYPE, "").lower()
+                json = await res.json(content_type=content_type)
+        except ClientResponseError as ex:
+            # Both the request URL and the redirect history can contain secrets.
+            info = ex.request_info
+            safe = RequestInfo(info.url.with_query(None), info.method, info.headers)
+            raise ClientResponseError(
+                safe, (), status=ex.status, message=ex.message
+            ) from None
+        except (RedirectClientError, ConnectionTimeoutError) as ex:
+            raise ClientError(type(ex).__name__) from None
 
-            _LOGGER.error("call to %s failed with %s", url, json)
-            msg = f"failure code {code} ({message}) for call {url}"
-            raise AuthenticationError(msg)
+        if not isinstance(json, dict):
+            raise AuthenticationError("Invalid authentication response")
+        _LOGGER.debug("got %s", json)
+        code = json.get("code")
+        if code == "0000":
+            return json.get("data")
+        message = json.get("msg", "")
+        if code in ["1005", "1010"]:
+            raise InvalidAuthenticationError(message)
+        if code == "1012":
+            raise InvalidVerificationCodeError(message)
+        if code == "1013":
+            raise DeviceVerificationRequiredError(message)
+
+        _LOGGER.error("call to %s failed with %s", url, json)
+        msg = f"failure code {code} ({message}) for call {url}"
+        raise AuthenticationError(msg)
 
     @staticmethod
     def __expect_dict(response: Any, error: str) -> dict[str, Any]:
@@ -245,13 +331,38 @@ class _AuthClient:
             endpoint, {"account": account_id, "password": password_hash}
         )
 
+    async def __call_login2_api(self, params: dict[str, str | int]) -> dict[str, Any]:
+        """Login like the Ecovacs app, which may require risk verification."""
+        self._risk_ticket = self._verify_id = None
+        self._verified_account = None
+        response = await self.__call_private_api(
+            "user/login2", params, api_version="v2"
+        )
+        data = self.__expect_dict(response, "Invalid login response")
+        result = data.get("loginResult")
+        if result == "SUCCESS":
+            return data
+
+        _LOGGER.warning("Login rejected (%s)", str(result))
+        ticket = data.get("riskTicket")
+        if result == "HIGH_RISK" and isinstance(ticket, str) and ticket:
+            self._risk_ticket = ticket
+            msg = f"Login verification required ({data.get('loginRiskScene')})"
+            raise DeviceVerificationRequiredError(msg)
+        if result is None:
+            raise AuthenticationError("Missing loginResult")
+        msg = f"Login rejected ({result})"
+        raise InvalidAuthenticationError(msg)
+
     async def __call_private_api(
-        self, endpoint: str, params: dict[str, str | int]
+        self, endpoint: str, params: dict[str, str | int], *, api_version: str = "v1"
     ) -> Any:
         """Call a signed private authentication API endpoint."""
         url = urljoin(
             self._config.login_url,
-            _PRIVATE_API_PATH_FORMAT.format(endpoint=endpoint, **self._meta),
+            _PRIVATE_API_PATH_FORMAT.format(
+                apiVersion=api_version, endpoint=endpoint, **self._meta
+            ),
         )
         return await self.__do_auth_response(
             url,
@@ -317,10 +428,10 @@ class _AuthClient:
         _LOGGER.debug("Loaded Ecovacs public key: %s", public_key.algorithm)
         return public_key
 
-    async def __encrypt_account(self, account: str) -> str:
+    async def __encrypt(self, value: str) -> str:
         public_key = await self.__get_public_key()
         # RSA keys use PKCS1v15 padding as required by the Ecovacs api, EC keys ECIES
-        encrypted = public_key.encrypt(account.encode())
+        encrypted = public_key.encrypt(value.encode())
         return base64.b64encode(encrypted).decode()
 
     @staticmethod
@@ -485,12 +596,14 @@ class Authenticator:
         account_id: str,
         password_hash: str,
         *,
+        password: str | None = None,
         account_credentials: AccountCredentials | None = None,
     ) -> None:
         self._auth_client = _AuthClient(
             config,
             account_id,
             password_hash,
+            password=password,
             on_account_credentials=self._set_account_credentials,
         )
 
@@ -515,6 +628,8 @@ class Authenticator:
     async def authenticate(self, *, force: bool = False) -> Credentials:
         """Authenticate on ecovacs servers."""
         async with self._lock:
+            if force:
+                self._auth_client.clear_login_error()
             credentials = self._credentials
             if credentials is None or force or credentials.expires_at < time.time():
                 credentials = await self._login()
@@ -543,7 +658,8 @@ class Authenticator:
 
     async def request_device_verification_code(self) -> None:
         """Request a one-time email code to verify the configured device ID."""
-        await self._auth_client.request_device_verification_code()
+        async with self._lock:
+            await self._auth_client.request_device_verification_code()
 
     async def verify_device(self, verification_code: str) -> Credentials:
         """Verify the configured device ID using a one-time email code."""
