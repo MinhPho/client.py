@@ -47,7 +47,8 @@ from deebot_client.device import Device
 
 device_id = md5(str(time.time()))
 account_id = "your email or phonenumber (cn)"
-password_hash = md5("yourPassword")
+password = "yourPassword"
+password_hash = md5(password)
 country = "DE"
 
 
@@ -58,7 +59,9 @@ async def main():
             session, device_id=device_id, alpha_2_country=country
         )
 
-        authenticator = Authenticator(rest_config, account_id, password_hash)
+        authenticator = Authenticator(
+            rest_config, account_id, password_hash, password=password
+        )
         api_client = ApiClient(authenticator)
 
         devices_ = await api_client.get_devices()
